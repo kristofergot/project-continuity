@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/README*.md
+!/install.py
+!/check.py
+!/project-continuity/
+!/project-continuity/SKILL.md
+!/project-continuity/scripts/
+!/project-continuity/scripts/continuity.py
+!/project-continuity/references/
+!/project-continuity/references/commands*.md

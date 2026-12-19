@@ -1,0 +1,111 @@
+import subprocess as sp,sys,os,shutil,tempfile,json,sqlite3,time,statistics,concurrent.futures as cf
+from pathlib import Path
+temp=tempfile.TemporaryDirectory()
+root=Path(temp.name).resolve()
+src=Path('project-continuity/scripts/continuity.py')
+script=root/'scripts'/src.name
+script.parent.mkdir()
+shutil.copy(src,script)
+(root/'.codex').mkdir();os.environ['HOME']=str(root);db=root/'.codex/project-continuity/state.sqlite3'
+failed=[]
+def check(label,v):
+ print('OK' if v else 'FAIL',label)
+ if not v: failed.append(label)
+def run(c,a,**x):
+ p=sp.run([sys.executable,script,a],input=json.dumps(x).encode(),env=dict(os.environ,CODEX_THREAD_ID=c,CODEX_SESSION_ID='S'+c),capture_output=True,timeout=10)
+ if p.returncode: return None
+ return json.loads(p.stdout)
+def sql(cmd):
+ with sqlite3.connect(db) as d:d.execute(cmd)
+def ref(r):return {k:r[k] for k in ('task','gen','rev')}
+def save(c,r,**patch):return run(c,'save',**ref(r),reason='этап',patch=patch)
+check('idle hook',run('A','hook',thread_id='A',hook_event_name='UserPromptSubmit',prompt='Привет')=={} and not db.exists())
+p=run('A','project',name='Учебный',root='demo',facts='Макет')['project']
+def start(c,name,copy):
+ return run(c,'start',project=p,name=name,copy=copy,state=dict(goal=name,stage='План',percent=10,basis='План готов',next='Проверка'))
+check('no empty daily',not list(db.parent.glob('daily-*.db')))
+a=start('A','Остатки','общая')
+with sqlite3.connect(next(db.parent.glob('daily-*.db'))) as daily:
+ check('first daily contains checkpoint',daily.execute('select count(*) from point').fetchone()[0]==1)
+b=start('B','Бэкапы','общая')
+d=start('D','Остатки','копия2')
+check('unicode duplicate names',len({z['task'] for z in (a,b,d)})==3)
+check('unbound',run('X','resume') is None)
+with cf.ThreadPoolExecutor(4) as e:
+ results=list(e.map(lambda k:save(k[0],k[1],stage=k[2]),[('A',a,'один'),('A',a,'два'),('B',b,'три'),('D',d,'четыре')]))
+check('concurrent CAS',sum(bool(v) for v in results)==3 and run('B','read')['stage']=='три' and run('A','read')['stage'] in ('один','два'))
+check('stale',save('A',a,stage='старое') is None)
+a=run('A','resume')
+check('owner',save('B',a,stage='чужое') is None)
+check('search',run('A','history',query='ОСТАТКИ') and not run('B','history',query='ОСТАТКИ'))
+check('large',save('A',a,issues='x '*1100) is None)
+check('pending',run('A','mark',**ref(a)) and run('A','resume')['pending'])
+def hook(c,t,k):return run(c,'hook',thread_id=t,hook_event_name=k,source='compact')
+check('hook isolate',not hook('A','B','PostCompact') and 'Остатки' in str(hook('A','A','SessionStart')) and hook('A','A','Stop'))
+check('pending blocks transfer',not run('A','offer',**ref(a),dest='C'))
+save('A',a,stage='готово')
+a=run('A','resume')
+run('A','offer',**ref(a),dest='C')
+check('transfer',not run('X','accept',task=a['task'],copy='общая') and run('C','accept',task=a['task'],copy='общая') and not run('A','resume') and not save('A',a,stage='ошибка'))
+op=dict(id='op',environment='стенд',action='сверка',expected='итог',status='intent',external='-',verification='-')
+def move(status):return save('C',run('C','resume'),operations={'op':dict(op,status=status,verification='результат')})
+check('operation',move('intent') and move('unknown') and not move('intent') and move('verified') and not move('running'))
+for i,v in enumerate(['password=FAKE123','Bearer demo','sessionid=FakeValue','pwd=Example123','postgres://user:pass@demo','auth=Example123','test@example.com','sk-test123456','пароль: пример','eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdef']):
+ check('secret '+str(i),not save('B',run('B','resume'),issues=v) and not any(v.encode() in f.read_bytes() for f in db.parent.iterdir()))
+check('unsafe id',not start('ghp_Example123456789','пример','пример'))
+check('git',not (root/'.git').exists())
+(root/'.git').mkdir()
+check('git write refused',not start('Y','тест','тест'))
+(root/'.git').rmdir()
+check('backup',run('C','backup'))
+c=run('C','resume')
+sql("UPDATE point SET body='{}' WHERE t='"+c['task']+"' AND n="+str(c['rev']))
+check('damage',not run('C','resume') and run('C','read',rev=c['rev']-1))
+shutil.copy(next(db.parent.glob('manual*')),db)
+check('restore',run('C','resume')==c)
+sql('UPDATE task SET rev=1 WHERE owner="C"')
+check('rollback pointer',not run('C','resume'))
+shutil.copy(next(db.parent.glob('manual*')),db)
+db.write_bytes(b'broken')
+check('broken database',not run('C','resume'))
+shutil.copy(next(db.parent.glob('manual*')),db)
+for i in range(8):
+ save('D',run('D','resume'),checks=('Проверка строки '+str(i)+' выполнена. ')*30)
+times=[]
+for i in range(3):
+ now=time.perf_counter()
+ card=run('D','resume')
+ times.append(round((time.perf_counter()-now)*1000,1))
+def size(x):return len(json.dumps(x,ensure_ascii=False,separators=(',',':')).encode())
+print('ms',times,'card',size(card),'full',size(run('D','read')),'history',sum(size(run('D','read',rev=i)) for i in range(1,card['rev']+1)))
+def git(dir,*args):
+ return sp.check_output(['git','-C',dir,*args],text=True).strip()
+repo=root/'repo'
+repo.mkdir()
+git(repo,'init','-q')
+git(repo,'-c','user.name=Test','-c','user.email=demo@example.invalid','commit','--allow-empty','-qm','demo')
+wt=root/'other'
+git(repo,'worktree','add','-q','--detach',str(wt))
+def common(dir):return str((dir/git(dir,'rev-parse','--git-common-dir')).resolve())
+check('worktree',common(repo)==common(wt) and start('W','копия',str(repo)) and start('Z','копия',str(wt)) and run('W','resume')['copy']!=run('Z','resume')['copy'])
+base=git(repo,'rev-parse','HEAD')
+save('W',run('W','resume'),checks=base)
+git(repo,'-c','user.name=Test','-c','user.email=demo@example.invalid','commit','--allow-empty','-qm','change')
+check('manual git drift',run('W','read')['checks']!=git(repo,'rev-parse','HEAD') and git(wt,'rev-parse','HEAD')==base)
+check('facts CAS',run('W','update-project',**ref(run('W','resume')),project_rev=1,facts='план') and not run('Z','update-project',**ref(run('Z','resume')),project_rev=1,facts='чужой'))
+check('expiry offer',run('W','offer',**ref(run('W','resume')),dest='V'))
+sql('UPDATE transfer SET expires=0')
+check('expiry reject',not run('V','accept',task=run('W','resume')['task'],copy='local'))
+check('untrusted hook',not run('W','hook',session_id='W',hook_event_name='PostCompact'))
+check('unsafe path',not start('Y','пример','https://demo/?key=FAKE'))
+check('no write on duplicate',save('Z',run('Z','resume'),stage='План')['unchanged'])
+checkpoint=run('Z','resume')
+run('Z','mark',**ref(checkpoint))
+child=sp.Popen([sys.executable,'-c','import sqlite3,sys,time; d=sqlite3.connect(sys.argv[1]); d.execute("UPDATE task SET rev=777");print(1,flush=True);time.sleep(15)',db],stdout=sp.PIPE)
+assert child.stdout.readline()
+child.kill()
+child.wait()
+check('crash rollback',run('Z','resume')==dict(checkpoint,pending=True))
+check('permissions',db.stat().st_mode&0o777==0o600 and db.parent.stat().st_mode&0o777==0o700)
+print('failed',failed)
+sys.exit(bool(failed))
